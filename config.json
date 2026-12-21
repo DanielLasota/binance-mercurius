@@ -1,0 +1,8 @@
+{
+  "spot-ws": "wss://stream.binance.com:443/stream?streams=",
+  "usdm-ws": "wss://fstream.binance.com/stream?streams=",
+  "coinm-ws": "wss://dstream.binance.com/stream?streams=",
+  "spot-rest": "https://api.binance.com/api/v3/",
+  "usdm-rest": "https://fapi.binance.com/fapi/v1/",
+  "coinm-rest": "https://dapi.binance.com/dapi/v1/"
+}

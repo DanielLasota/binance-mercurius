@@ -1,0 +1,55 @@
+# Local IDE and editor state
+.idea/
+*.iml
+.vscode/
+.vs/
+.cache/
+*.swp
+*~
+
+# CMake, CTest and Ninja
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+/CMakeUserPresets.json
+/CMakeCache.txt
+/CMakeFiles/
+/cmake_install.cmake
+/install_manifest.txt
+/CTestTestfile.cmake
+/Testing/
+/Makefile
+/build.ninja
+/.ninja_deps
+/.ninja_log
+/compile_commands.json
+/_deps/
+
+# Linux binaries and compiler output
+/mercurius
+*.o
+*.a
+*.so
+*.so.*
+*.gch
+*.pch
+
+# Profiling, coverage and crash dumps
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+*.gcov
+perf.data
+perf.data.*
+/core
+/core.[0-9]*
+
+# Local configuration and logs
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
