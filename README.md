@@ -1,5 +1,44 @@
 # binance-mercurius
 
+## Amazon Linux 2023 na EC2
+
+Na świeżej instancji zaloguj się jako `ec2-user` i wykonaj w Bashu
+
+```bash
+sudo dnf install -y git
+git clone https://github.com/DanielLasota/binance-mercurius.git
+cd binance-mercurius
+./setup.sh
+./build-aws/mercurius --endpoint spot-ws --timestamp kernel --rounds 1
+```
+
+Jeśli masz już repozytorium, zacznij od `./setup.sh` w jego katalogu.
+Skrypt korzysta z `sudo` przy instalacji pakietów przez DNF. Wymaga dostępu
+do repozytoriów Amazon Linux, GitHuba i w przypadku instalacji oneAPI
+do repozytorium Intela.
+
+- **x86_64** — domyślnie Intel oneAPI `icpx`. Polecenie `./setup.sh --gcc`
+  wybiera GCC 14 i pomija instalację oneAPI. W testowym obrazie x86_64
+  same pakiety oneAPI z zależnościami zajęły około 3,1 GiB po instalacji.
+- **Graviton (aarch64)** — skrypt wybiera GCC 14.
+
+Skrypt sprawdza SHA-256 pobranych archiwów CMake, c-ares i nlohmann/json.
+Zależności projektu oraz wyniki kompilacji trafiają do `build-aws/`.
+Po udanym CTest plik `build-aws/mercurius` wskazuje na ostatnią przetestowaną
+wersję. Po `git pull` ponownie uruchom skrypt z wybraną opcją kompilatora.
+Jeżeli masz mało RAM, ogranicz równoległość przez
+`CMAKE_BUILD_PARALLEL_LEVEL=1 ./setup.sh`.
+
+Skrypt wyświetla możliwości timestampingu domyślnego interfejsu. Nie zmienia
+ustawień ENA ani `/etc/hosts`. Zacznij od `kernel`. Do `nic` potrzebujesz
+sprzętowego odbioru, zegara PHC i filtra RX dla całego ruchu.
+Sprawdź [wymagania AWS dla PHC i ENA](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configure-ec2-ntp.html).
+
+W dalszych przykładach po instalacji skryptem używaj `./build-aws/mercurius`
+w miejscu `./build/mercurius`.
+
+## Ręczna kompilacja na Linuksie
+
 Linux, C++23. Wymaga CMake, pkg-config, OpenSSL 3 z systemowym magazynem CA,
 c-ares >= 1.28 z obsługą wątków i nagłówków nlohmann/json.
 
