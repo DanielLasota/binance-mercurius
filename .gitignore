@@ -47,6 +47,8 @@ perf.data.*
 /core.[0-9]*
 
 # Local configuration and logs
+/.mercurius-*.json
+/.mercurius-*.tmp
 .env
 .env.*
 !.env.example

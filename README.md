@@ -75,7 +75,10 @@ do katalogu budowania.
 | `--timestamp kernel` | Timestamp jądra Linux |
 | `--timestamp nic` | Sprzętowy timestamp karty sieciowej |
 | `--interface ens5` | Interfejs wymagany w trybie `nic`. Zastąp `ens5` nazwą swojego interfejsu. |
-| `--rounds 10` | Liczba rund (domyślnie 5) |
+| `--rounds 10` | Liczba rund (domyślnie 5, z `--discover-secs` lub `--use-cache` jedna) |
+| `--discover-only` | Tylko zbieranie IPv4 do pliku, domyślnie do 300 s |
+| `--discover-secs 60` | Budżet czasu na DNS. Bez `--discover-only` potem mierzy IP z tego przebiegu |
+| `--use-cache` | Benchmark adresów widzianych w ostatnich 24 h, bez zapytań DNS |
 | `--write-host` | Jednorazowy backup i zapis zwycięskiego IP do `/etc/hosts` |
 | `--restore-host` | Przywrócenie całego pliku z `/etc/hosts.bak` |
 | `--self-test` | Testy wewnętrzne |
@@ -108,10 +111,98 @@ sudo ./build-aws/mercurius --restore-host
 ./build-aws/mercurius --self-test
 ```
 
+## Spot WebSocket na EC2 krok po kroku
+
+Uruchamiaj polecenia w katalogu repozytorium. Przykłady zakładają, że
+`enp39s0` ma aktywny filtr RX dla całego ruchu i dostępny zegar PHC.
+
+### 1. Kompilacja
+
+```bash
+./setup.sh
+```
+
+### 2. Zbieranie IP przez DNS z budżetem 5 minut
+
+```bash
+./build-aws/mercurius \
+  --endpoint spot-ws \
+  --discover-only \
+  --discover-secs 300
+```
+
+Program zapisuje wyniki w `.mercurius-stream.binance.com.json`.
+Możesz powtarzać ten krok, aby uzupełniać historię bez otwierania połączeń WS.
+
+### 3. Benchmark z cache (zalecany)
+
+Program mierzy wszystkie adresy widziane w ostatnich 24 godzinach.
+
+```bash
+sudo ./build-aws/mercurius \
+  --endpoint spot-ws \
+  --use-cache \
+  --timestamp nic \
+  --interface enp39s0 \
+  --rounds 1
+```
+
+### 4. Benchmark z zapisem zwycięzcy do `/etc/hosts`
+
+Jeśli chcesz automatycznie przypisać zwycięskie IP, wykonaj ten krok **zamiast
+kroku 3**. Polecenie uruchamia nowy pomiar i zapisuje jego zwycięzcę.
+
+```bash
+sudo ./build-aws/mercurius \
+  --endpoint spot-ws \
+  --use-cache \
+  --timestamp nic \
+  --interface enp39s0 \
+  --rounds 1 \
+  --write-host
+```
+
+### Alternatywnie — zbieranie IP i benchmark jednym poleceniem
+
+Zamiast kroków 2 i 3 możesz zebrać adresy i od razu zmierzyć tylko te IP,
+które DNS zwrócił w bieżącym przebiegu. Program również aktualizuje cache.
+
+```bash
+sudo ./build-aws/mercurius \
+  --endpoint spot-ws \
+  --discover-secs 300 \
+  --timestamp nic \
+  --interface enp39s0 \
+  --rounds 1
+```
+
+## Zbieranie IP
+
+Zwykły benchmark wysyła po trzy zapytania A do 1.1.1.1 i 8.8.8.8.
+`--discover-only` lub `--discover-secs` dodaje 9.9.9.9, 208.67.222.222
+i resolver AWS VPC 169.254.169.253. Każdy resolver jest odpytywany po
+najkrótszym TTL z jego odpowiedzi A i CNAME (minimum 1 s). Po błędzie
+ponawia próbę po 5 s. Program kończy zbieranie, gdy nie ma już czasu
+na kolejne zapytanie lub każdy resolver zwrócił co najmniej trzy odpowiedzi
+bez nowych IP od ostatniego odkrycia. To nie gwarantuje kompletności puli.
+Rozpoczęte zapytanie może zakończyć się po upływie budżetu.
+
+`unique` i `new` dotyczą bieżącego przebiegu. `history` liczy wszystkie
+IP zapisane w `.mercurius-<host>.json` w bieżącym katalogu. Po każdej
+udanej odpowiedzi program aktualizuje `first_seen`, `last_seen` (czas Unix
+w sekundach) i `seen_count` (liczba odpowiedzi zawierających IP).
+Uruchamiaj jeden zapisujący proces na host. Okno 24 h dla `--use-cache`
+jest kryterium wyboru kandydatów do pomiaru. Adres mógł już zniknąć z DNS.
+
+Przy `--discover-secs` i `--use-cache` dla `stream.binance.com` program
+odrzuca benchmark powyżej 300 prób (IP × rundy). [Limit Binance](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#websocket-limits)
+obejmuje wszystkie próby z jednego IP w ciągu 5 minut, także z innych
+uruchomień i procesów. Samo zbieranie DNS nie otwiera połączeń WS.
+
 ## Pomiar
 
-Każdy resolver (1.1.1.1 i 8.8.8.8) dostaje trzy zapytania A bez lokalnego
-cache i bez odczytu hosts. Każda runda otwiera równolegle nowe połączenie
+Zapytania DNS pomijają lokalny cache c-ares i plik hosts.
+Każda runda otwiera równolegle nowe połączenie
 do każdego unikalnego IPv4. SNI, weryfikacja certyfikatu i HTTP Host
 używają nazwy z URL.
 

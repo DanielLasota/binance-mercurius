@@ -21,12 +21,15 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -81,40 +84,132 @@ void dns_check(int status) {
     check(status == ARES_SUCCESS, ares_strerror(status));
 }
 
-set<string> discover(const string& host) {
+struct Answer {
     set<string> ips;
-    for (auto server : {"1.1.1.1", "8.8.8.8"}) {
-        ares_options opt{};
-        char dns[] = "b"; // Ignore /etc/hosts, including our own previous winner.
-        opt.lookups = dns;
-        opt.timeout = 2000;
-        opt.tries = 1;
-        ares_channel ch{};
-        dns_check(ares_init_options(&ch, &opt, ARES_OPT_EVENT_THREAD | ARES_OPT_LOOKUPS |
-                                    ARES_OPT_QUERY_CACHE | ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES));
-        unique_ptr<ares_channeldata, decltype(&ares_destroy)> guard(ch, ares_destroy);
-        dns_check(ares_set_servers_csv(ch, server));
-        ares_addrinfo_hints hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_flags = ARES_AI_NOSORT;
-        cout << "DNS " << server << " x3\n" << flush;
-        for (int i = 0; i < 3; ++i) {
-            ares_getaddrinfo(ch, host.c_str(), nullptr, &hints,
-                [](void* arg, int status, int, ares_addrinfo* result) {
-                    if (status) cerr << "DNS: " << ares_strerror(status) << '\n';
-                    if (!result) return;
-                    for (auto n = result->nodes; n; n = n->ai_next) {
-                        char ip[INET_ADDRSTRLEN];
-                        auto addr = reinterpret_cast<sockaddr_in*>(n->ai_addr);
-                        if (n->ai_family == AF_INET && inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof ip))
-                            static_cast<set<string>*>(arg)->insert(ip);
+    int ttl = INT_MAX;
+};
+
+Answer lookup(const string& host, const char* server, int queries = 1) {
+    ares_options opt{};
+    char dns[] = "b"; // Ignore /etc/hosts, including our own previous winner.
+    opt.lookups = dns;
+    opt.timeout = 2000;
+    opt.tries = 1;
+    ares_channel ch{};
+    dns_check(ares_init_options(&ch, &opt, ARES_OPT_EVENT_THREAD | ARES_OPT_LOOKUPS |
+                                ARES_OPT_QUERY_CACHE | ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES));
+    unique_ptr<ares_channeldata, decltype(&ares_destroy)> guard(ch, ares_destroy);
+    dns_check(ares_set_servers_csv(ch, server));
+    ares_addrinfo_hints hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_flags = ARES_AI_NOSORT;
+    Answer answer;
+    for (int i = 0; i < queries; ++i) {
+        ares_getaddrinfo(ch, host.c_str(), nullptr, &hints,
+            [](void* arg, int status, int, ares_addrinfo* result) {
+                if (status) cerr << "DNS: " << ares_strerror(status) << '\n';
+                if (!result) return;
+                auto& a = *static_cast<Answer*>(arg);
+                for (auto c = result->cnames; c; c = c->next) a.ttl = min(a.ttl, c->ttl);
+                for (auto n = result->nodes; n; n = n->ai_next) {
+                    char ip[INET_ADDRSTRLEN];
+                    auto addr = reinterpret_cast<sockaddr_in*>(n->ai_addr);
+                    if (n->ai_family == AF_INET && inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof ip)) {
+                        a.ips.insert(ip);
+                        a.ttl = min(a.ttl, n->ai_ttl);
                     }
-                    ares_freeaddrinfo(result);
-                }, &ips);
-            dns_check(ares_queue_wait_empty(ch, -1));
+                }
+                ares_freeaddrinfo(result);
+            }, &answer);
+        dns_check(ares_queue_wait_empty(ch, -1));
+    }
+    return answer;
+}
+
+struct Observation {
+    time_t first_seen = 0, last_seen = 0;
+    uint64_t seen_count = 0;
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Observation, first_seen, last_seen, seen_count)
+using History = map<string, Observation>;
+
+set<string> recent_ips(const History& history, time_t now) {
+    set<string> ips;
+    for (auto& [ip, obs] : history) {
+        in_addr addr{};
+        check(inet_pton(AF_INET, ip.c_str(), &addr) == 1, "invalid IPv4 in DNS cache");
+        if (obs.last_seen >= now - 86400 && obs.last_seen <= now) ips.insert(ip);
+    }
+    return ips;
+}
+
+void save_history(const string& path, const History& history) {
+    string tmp = path + "." + to_string(getpid()) + ".tmp";
+    ofstream file(tmp, ios::noreplace);
+    file << json(history).dump(2) << '\n';
+    file.close();
+    check(file.good(), "cannot write " + tmp);
+    sys(rename(tmp.c_str(), path.c_str()), "rename DNS cache");
+}
+
+set<string> discover(const string& host, int seconds, bool use_cache) {
+    set<string> ips;
+    if (!seconds && !use_cache) {
+        for (auto server : {"1.1.1.1", "8.8.8.8"}) {
+            cout << "DNS " << server << " x3\n" << flush;
+            ips.merge(lookup(host, server, 3).ips);
+        }
+        return ips;
+    }
+
+    string path = ".mercurius-" + host + ".json";
+    History history;
+    if (ifstream file(path); file) history = json::parse(file).get<History>();
+    else check(!use_cache && errno == ENOENT, "cannot read " + path);
+    if (use_cache) {
+        ips = recent_ips(history, time(nullptr));
+        check(!ips.empty(), "no IPs seen in the last 24h in " + path);
+        return ips;
+    }
+
+    using Clock = chrono::steady_clock;
+    const auto start = Clock::now(), end = start + chrono::seconds(seconds);
+    struct Resolver {
+        const char* ip;
+        Clock::time_point next{};
+        int quiet = 0;
+    };
+    Resolver servers[] = {{"1.1.1.1"}, {"8.8.8.8"}, {"9.9.9.9"}, {"208.67.222.222"}, {"169.254.169.253"}};
+    for (;;) {
+        auto& server = *ranges::min_element(servers, {}, &Resolver::next);
+        if (server.next >= end) break;
+        this_thread::sleep_until(server.next);
+        if (Clock::now() >= end) break;
+        auto answer = lookup(host, server.ip);
+        server.next = Clock::now() + chrono::seconds(answer.ips.empty() ? 5 : max(1, answer.ttl));
+        if (answer.ips.empty()) continue;
+        auto before = ips.size();
+        auto now = time(nullptr);
+        for (auto& ip : answer.ips) {
+            ips.insert(ip);
+            auto& obs = history[ip];
+            if (!obs.seen_count) obs.first_seen = now;
+            obs.last_seen = now;
+            ++obs.seen_count;
+        }
+        save_history(path, history);
+        cout << chrono::duration_cast<chrono::seconds>(Clock::now() - start).count()
+             << "s  " << server.ip << "  unique=" << ips.size() << "  new=" << ips.size() - before
+             << "  history=" << history.size() << '\n' << flush;
+        if (ips.size() != before) {
+            for (auto& s : servers) s.quiet = 0;
+        } else ++server.quiet;
+        if (ranges::all_of(servers, [](auto& s) { return s.quiet >= 3; })) {
+            cout << "DNS: 3 replies per resolver without new IPs\n";
+            return ips;
         }
     }
-    check(!ips.empty(), "no DNS A records");
+    cout << "DNS: no more queries within time budget\n";
     return ips;
 }
 
@@ -564,6 +659,8 @@ void change_hosts(const string& host = {}, const string& ip = {}) {
 }
 
 void self_test() {
+    History history{{"192.0.2.1", {1, 3600, 2}}, {"192.0.2.2", {1, 3599, 1}}};
+    check(recent_ips(json(history).get<History>(), 90000) == set<string>{"192.0.2.1"}, "DNS cache age");
     Samples s{1, 2, 3, 4};
     check(percentile(s, 50) == 2 && percentile(s, 99) == 4 && jitter(s) == sqrt(1.25), "stats");
     vector<Result> rows(2);
@@ -596,43 +693,58 @@ int main(int argc, char** argv) try {
     }
     Source src;
     string endpoint;
-    int rounds = 5;
-    bool write = false;
+    int rounds = 0, seconds = 0;
+    bool write = false, only = false, use_cache = false;
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "--self-test") { self_test(); return 0; }
         if (arg == "--help") {
             cout << "mercurius --endpoint NAME [--rounds N] [--timestamp app|kernel|nic] "
-                    "[--interface IFACE] [--write-host]\nmercurius --restore-host\n";
+                    "[--interface IFACE] [--write-host] [--discover-secs N | --use-cache]\n"
+                    "mercurius --endpoint NAME --discover-only [--discover-secs N]\n"
+                    "mercurius --restore-host\n";
             return 0;
         }
         if (arg == "--write-host") { write = true; continue; }
+        if (arg == "--discover-only") { only = true; continue; }
+        if (arg == "--use-cache") { use_cache = true; continue; }
         check(++i < argc, "missing value for " + arg);
         if (arg == "--endpoint") endpoint = argv[i];
         else if (arg == "--timestamp") src.mode = argv[i];
         else if (arg == "--interface") src.device = argv[i];
-        else if (arg == "--rounds") {
+        else if (arg == "--rounds" || arg == "--discover-secs") {
             size_t used;
-            rounds = stoi(argv[i], &used);
-            check(used == strlen(argv[i]) && rounds > 0, "invalid rounds");
+            int value = stoi(argv[i], &used);
+            check(used == strlen(argv[i]) && value > 0, "invalid " + arg);
+            if (arg == "--rounds") rounds = value;
+            else seconds = value;
         } else throw runtime_error("unknown option: " + arg);
     }
+    check(!only || !write, "--discover-only cannot write /etc/hosts");
+    check(!use_cache || (!only && !seconds), "--use-cache conflicts with discovery");
+    if (only && !seconds) seconds = 300;
+    if (!rounds) rounds = seconds || use_cache ? 1 : 5;
     ifstream config("config.json");
     check(config.good(), "cannot open config.json");
     auto urls = json::parse(config);
     check(urls.contains(endpoint), "select --endpoint from config.json: " + urls.dump(2));
     string url = urls.at(endpoint);
     Endpoint e = parse_url(url);
+    if (!only) setup(src);
+    cout << (use_cache ? "Cache " : "DNS ") << e.host << '\n';
+    dns_check(ares_library_init(ARES_LIB_INIT_ALL));
+    auto ips = discover(e.host, seconds, use_cache);
+    ares_library_cleanup();
+    check(!ips.empty(), "no DNS A records");
+    cout << ips.size() << " unique IPv4 addresses\n";
+    for (auto& ip : ips) cout << "  " << ip << '\n';
+    if (only) return 0;
+    if (e.host == "stream.binance.com" && (seconds || use_cache))
+        check(ips.size() * rounds <= 300, "Spot WS: over 300 connection attempts, reduce rounds or IPs");
+    vector<Result> rows;
+    for (auto& ip : ips) rows.emplace_back().ip = ip;
     cout << url + (e.stream.empty() ? "ping" : e.stream) << "  timestamp=" << src.mode
          << "  rounds=" << rounds << '\n';
-    setup(src);
-    dns_check(ares_library_init(ARES_LIB_INIT_ALL));
-    vector<Result> rows;
-    for (auto& ip : discover(e.host)) {
-        rows.emplace_back().ip = ip;
-        cout << "  " << ip << '\n';
-    }
-    ares_library_cleanup();
     unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
     check(ctx && SSL_CTX_set_default_verify_paths(ctx.get()), "TLS trust store");
     SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
