@@ -34,9 +34,6 @@ ustawień ENA ani `/etc/hosts`. Zacznij od `kernel`. Do `nic` potrzebujesz
 sprzętowego odbioru, zegara PHC i filtra RX dla całego ruchu.
 Sprawdź [wymagania AWS dla PHC i ENA](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configure-ec2-ntp.html).
 
-W dalszych przykładach po instalacji skryptem używaj `./build-aws/mercurius`
-w miejscu `./build/mercurius`.
-
 ## Ręczna kompilacja na Linuksie
 
 Linux, C++23. Wymaga CMake, pkg-config, OpenSSL 3 z systemowym magazynem CA,
@@ -47,15 +44,69 @@ source /opt/intel/oneapi/setvars.sh
 cmake -S . -B build -DCMAKE_CXX_COMPILER=icpx
 cmake --build build
 ctest --test-dir build --output-on-failure
-
-./build/mercurius --endpoint spot-ws --timestamp kernel --rounds 10
-./build/mercurius --endpoint usdm-rest --timestamp app
-./build/mercurius --endpoint coinm-ws --timestamp nic --interface eth0
 ```
 
-Program czyta `config.json` z bieżącego katalogu. CMake kopiuje go też do
-katalogu budowania. Wybierz `spot-ws`, `usdm-ws`, `coinm-ws`, `spot-rest`,
-`usdm-rest` lub `coinm-rest`. Domyślnie wykonuje 5 rund w trybie `app`.
+## Składnia
+
+```text
+./build-aws/mercurius --endpoint <nazwa> [opcje]
+```
+
+Po ręcznej kompilacji użyj `./build/mercurius` zamiast `./build-aws/mercurius`.
+Program czyta `config.json` z bieżącego katalogu. CMake kopiuje go również
+do katalogu budowania.
+
+## Endpointy
+
+| `--endpoint` | Rynek |
+|---|---|
+| `spot-ws` | Spot WebSocket |
+| `usdm-ws` | USDⓈ-M Futures WebSocket |
+| `coinm-ws` | COIN-M Futures WebSocket |
+| `spot-rest` | Spot REST |
+| `usdm-rest` | USDⓈ-M Futures REST |
+| `coinm-rest` | COIN-M Futures REST |
+
+## Argumenty
+
+| Argument | Działanie |
+|---|---|
+| `--timestamp app` | Timestamp aplikacji (domyślny) |
+| `--timestamp kernel` | Timestamp jądra Linux |
+| `--timestamp nic` | Sprzętowy timestamp karty sieciowej |
+| `--interface ens5` | Interfejs wymagany w trybie `nic`. Zastąp `ens5` nazwą swojego interfejsu. |
+| `--rounds 10` | Liczba rund (domyślnie 5) |
+| `--write-host` | Jednorazowy backup i zapis zwycięskiego IP do `/etc/hosts` |
+| `--restore-host` | Przywrócenie całego pliku z `/etc/hosts.bak` |
+| `--self-test` | Testy wewnętrzne |
+| `--help` | Pomoc |
+
+**Brak fallbacku timestampów.** Niedostępne źródło oznacza błąd.
+
+## Przykłady
+
+```bash
+# Podstawowy
+./build-aws/mercurius --endpoint spot-ws
+
+# Kernel
+./build-aws/mercurius --endpoint usdm-ws --timestamp kernel --rounds 5
+
+# Hardware NIC
+sudo ./build-aws/mercurius --endpoint usdm-ws --timestamp nic --interface ens5
+
+# REST
+./build-aws/mercurius --endpoint usdm-rest --timestamp kernel --rounds 20
+
+# Benchmark i zapis zwycięzcy
+sudo ./build-aws/mercurius --endpoint usdm-ws --timestamp kernel --write-host
+
+# Przywrócenie backupu
+sudo ./build-aws/mercurius --restore-host
+
+# Testy
+./build-aws/mercurius --self-test
+```
 
 ## Pomiar
 
@@ -102,11 +153,6 @@ grupy. Wyłącz GRO/LRO na interfejsie pomiarowym, jeśli zależy Ci na
 rozdzielczości pakietowej. Gniazdo TCP nie odtworzy utraconych znaczników.
 
 ## Zapis i przywracanie /etc/hosts
-
-```sh
-sudo ./build/mercurius --endpoint spot-ws --write-host
-sudo ./build/mercurius --restore-host
-```
 
 `--write-host` przed pierwszą zmianą tworzy `/etc/hosts.bak`. Jeśli kopia
 już istnieje, program jej nie nadpisuje. Zwycięskie IPv4 zapisuje w wierszu
