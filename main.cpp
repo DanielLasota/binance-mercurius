@@ -18,6 +18,10 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "Pairs.hpp"
+#include <simdjson.h>
+#include <atomic>
+#include <deque>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -32,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -61,22 +66,40 @@ struct Fd {
 };
 
 struct Endpoint {
-    string host, authority, path, stream;
+    string host, authority, path;
+    bool ws = false, depth = false;
+    unordered_map<string_view, size_t> symbols;
+    vector<string> streams;
 };
 
-Endpoint parse_url(string url) {
-    bool ws = url.starts_with("wss://");
-    check(ws || url.starts_with("https://"), "expected wss:// or https://");
-    url.erase(0, ws ? 6 : 8);
+Endpoint parse_url(string url, const Market* market = nullptr, bool depth = false) {
+    Endpoint e;
+    e.ws = url.starts_with("wss://");
+    check(e.ws || url.starts_with("https://"), "expected wss:// or https://");
+    check(e.ws == (market != nullptr), "unsupported endpoint or protocol");
+    url.erase(0, e.ws ? 6 : 8);
     auto slash = url.find('/');
     check(slash != string::npos && url.find_first_of(" \t\r\n#") == string::npos, "invalid URL");
-    Endpoint e;
     e.authority = url.substr(0, slash);
     e.host = e.authority.substr(0, e.authority.find(':'));
     check(!e.host.empty() && e.host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") == string::npos
           && (e.authority == e.host || e.authority == e.host + ":443"), "invalid host or port");
-    if (ws) e.stream = (e.host == "dstream.binance.com" ? "btcusd_perp" : "btcusdt") + string("@bookTicker");
-    e.path = url.substr(slash) + (ws ? e.stream : "ping");
+    e.path = url.substr(slash);
+    if (!market) {
+        e.path += "ping";
+        return e;
+    }
+    e.depth = depth;
+    for (auto symbol : market->pairs) {
+        string stream(symbol);
+        for (char& ch : stream) ch = char(tolower(static_cast<unsigned char>(ch)));
+        stream += depth ? "@depth@100ms" : "@trade";
+        if (!e.streams.empty()) e.path += '/';
+        e.path += stream;
+        e.symbols.emplace(symbol, e.streams.size());
+        e.streams.push_back(move(stream));
+    }
+    if (market->endpoint == "spot-ws") e.path += "&timeUnit=microsecond";
     return e;
 }
 
@@ -305,7 +328,7 @@ void receive(Connection& c, const Source& src) {
         if (n > 0) {
             if (src.mode == "app") c.stamp = now();
             c.buffer.append(data, n);
-            check(c.buffer.size() <= 65536, "oversized message");
+            check(c.buffer.size() <= (4u << 20) + sizeof data + 10, "oversized message");
             return;
         }
         int error = SSL_get_error(c.ssl.get(), n);
@@ -341,51 +364,111 @@ string control_frame(int opcode, string_view payload) {
 struct Frame {
     int opcode;
     bool fin;
-    string data;
+    string_view data;
 };
 
-bool next_frame(string& b, Frame& f) {
+constexpr size_t max_message = 4u << 20;
+
+bool next_frame(string_view& b, Frame& f) {
     if (b.size() < 2) return false;
     f.fin = b[0] & 128;
     f.opcode = b[0] & 15;
     size_t n = uint8_t(b[1]), header = 2;
-    check(!(b[0] & 112) && n < 127 && (f.opcode < 8 || (f.fin && n < 126)), "bad WS frame");
-    if (n == 126) {
-        if (b.size() < 4) return false;
-        n = uint8_t(b[2]) * 256u + uint8_t(b[3]);
-        header = 4;
+    check(!(b[0] & 112) && n < 128 && (f.opcode < 8 || (f.fin && n < 126)), "bad WS frame");
+    if (n >= 126) {
+        header += n == 126 ? 2 : 8;
+        if (b.size() < header) return false;
+        n = 0;
+        for (size_t i = 2; i < header; ++i) {
+            n = n * 256 + uint8_t(b[i]);
+            check(n <= max_message, "oversized WS frame");
+        }
     }
     if (b.size() < header + n) return false;
     f.data = b.substr(header, n);
-    b.erase(0, header + n);
+    b.remove_prefix(header + n);
     return true;
 }
+
+struct Key {
+    size_t symbol;
+    uint64_t first, last;
+    auto operator<=>(const Key&) const = default;
+};
+
+struct Event {
+    Key key;
+    ns stamp;
+};
 
 struct Result {
     string ip;
     Samples tcp, connect, tls, rtt, lag;
-    unordered_map<uint64_t, ns> events;
-    int errors = 0, drops = 0;
+    vector<Samples> by_symbol;
+    vector<Event> events;
+    set<size_t> active;
+    size_t received = 0, total = 0, messages = 0, bytes = 0;
+    int errors = 0, drops = 0, wins = 0;
+
+    double coverage() const { return total ? 100.0 * received / total : 0; }
+
 };
+
+// The last handshake (or failure) schedules a shared window. Early readers
+// keep draining TLS during setup so their socket buffers do not fill up.
+constexpr ns second_ns = 1'000'000'000;
+struct Window {
+    atomic<size_t> pending;
+    int seconds;
+    atomic<ns> start{0};
+    void ready() {
+        if (--pending == 0) start = now() + 3 * second_ns;
+    }
+};
+
+Key parse_event(simdjson::ondemand::parser& parser, string& text, const Endpoint& e) {
+    if (text.capacity() < text.size() + simdjson::SIMDJSON_PADDING)
+        text.reserve(text.size() + simdjson::SIMDJSON_PADDING);
+    auto doc = parser.iterate(text).value();
+    auto stream = doc["stream"].get_string().value();
+    auto data = doc["data"].get_object().value();
+    auto symbol = e.symbols.at(data["s"].get_string().value());
+    check(stream == e.streams[symbol], "unexpected stream");
+    if (!e.depth) return {symbol, 0, data["t"].get_uint64().value()};
+    auto first = data["U"].get_uint64().value();
+    return {symbol, first, data["u"].get_uint64().value()};
+}
 
 ns elapsed(ns start, ns end) {
     check(end >= start, "negative RTT: check clock and timestamp source");
     return end - start;
 }
 
-void websocket(Connection& c, const Source& src, const Endpoint& e, Result& r) {
+void websocket(Connection& c, const Source& src, const Endpoint& e, Result& r, Window*& window) {
     string ping = "mercurius";
     auto frame = control_frame(9, ping);
-    ns deadline = now() + 2'000'000'000;
+    simdjson::ondemand::parser parser;
+    r.events.reserve(65536);
     ns start = now(src.clock);
     send_tls(c, frame);
+    window->ready();
+    auto& shared = *window;
+    window = nullptr;
     ns pong = -1;
     string text;
     bool fragmented = false;
     Frame f{};
-    do {
-        if (!next_frame(c.buffer, f)) {
+    string_view unread = c.buffer;
+    ns begin = 0;
+    size_t bytes = 0;
+    for (;;) {
+        if (!begin) begin = shared.start.load();
+        ns t = now();
+        if (begin && t >= begin + shared.seconds * second_ns) break;
+        if (!next_frame(unread, f)) {
+            c.buffer.erase(0, c.buffer.size() - unread.size());
             receive(c, src);
+            unread = c.buffer;
             continue;
         }
         if (f.opcode == 8) throw Disconnect("WS close");
@@ -394,26 +477,28 @@ void websocket(Connection& c, const Source& src, const Endpoint& e, Result& r) {
             if (pong == -1 && f.data == ping) pong = elapsed(start, c.stamp);
         } else {
             check(f.opcode == (fragmented ? 0 : 1), "unexpected WS opcode");
+            check(text.size() + f.data.size() <= max_message, "oversized WS message");
             text += f.data;
-            check(text.size() <= 65536, "oversized WS message");
             fragmented = !f.fin;
             if (fragmented) continue;
-            auto msg = json::parse(text);
-            check(msg.at("stream") == e.stream, "unexpected stream");
-            auto& id = msg.at("data").at("u");
-            check(id.is_number_unsigned(), "invalid update ID");
-            r.events.try_emplace(id.get<uint64_t>(), c.stamp);
+            auto key = parse_event(parser, text, e);
+            if (begin && t >= begin) {
+                r.events.push_back({key, c.stamp});
+                bytes += text.size();
+            }
             text.clear();
         }
-    } while (now() < deadline + (pong < 0 ? 3'000'000'000LL : 0));
+    }
     check(pong >= 0, "missing WS pong");
-    check(!r.events.empty(), "no bookTicker events");
+    check(!r.events.empty(), "no WS events");
     send_tls(c, control_frame(8, ""));
+    r.bytes += bytes;
+    r.messages += r.events.size();
     r.rtt.push_back(pong);
 }
 
-void request(Connection& c, const Endpoint& e, const Source& src, Result& r) {
-    bool ws = !e.stream.empty();
+void request(Connection& c, const Endpoint& e, const Source& src, Result& r, Window*& window) {
+    bool ws = e.ws;
     string req = "GET " + e.path + " HTTP/1.1\r\nHost: " + e.authority + "\r\n";
     string accept;
     if (ws) {
@@ -430,7 +515,10 @@ void request(Connection& c, const Endpoint& e, const Source& src, Result& r) {
     ns start = now(src.clock);
     send_tls(c, req);
     size_t end;
-    while ((end = c.buffer.find("\r\n\r\n")) == string::npos) receive(c, src);
+    while ((end = c.buffer.find("\r\n\r\n")) == string::npos) {
+        check(c.buffer.size() <= 65536, "oversized HTTP header");
+        receive(c, src);
+    }
     string header = c.buffer.substr(0, end + 2);
     c.buffer.erase(0, end + 4);
     check(header.starts_with(ws ? "HTTP/1.1 101 " : "HTTP/1.1 200 "), header.substr(0, header.find('\r')));
@@ -445,7 +533,7 @@ void request(Connection& c, const Endpoint& e, const Source& src, Result& r) {
             valid = token == accept;
         }
         check(valid, "invalid WS accept");
-        websocket(c, src, e, r);
+        websocket(c, src, e, r, window);
     } else {
         // Binance /ping has a fixed JSON body, including with chunked transfer.
         transform(header.begin(), header.end(), header.begin(), [](unsigned char ch) { return tolower(ch); });
@@ -457,7 +545,7 @@ void request(Connection& c, const Endpoint& e, const Source& src, Result& r) {
     }
 }
 
-void probe(SSL_CTX* ctx, const Endpoint& e, const Source& src, Result& r) {
+void probe(SSL_CTX* ctx, const Endpoint& e, const Source& src, Result& r, Window*& window) {
     Connection c;
     int fd = c.socket.fd = socket(AF_INET, SOCK_STREAM, 0);
     sys(fd, "socket");
@@ -498,24 +586,7 @@ void probe(SSL_CTX* ctx, const Endpoint& e, const Source& src, Result& r) {
     BIO* input = BIO_new(BIO_s_mem());
     check(input, "BIO_new");
     SSL_set0_rbio(ssl, input);
-    request(c, e, src, r);
-}
-
-void compare_events(vector<Result>& rows) {
-    vector<Result*> live;
-    for (auto& r : rows)
-        if (!r.events.empty()) live.push_back(&r);
-    if (live.size() < 2) return;
-    for (auto [id, first] : live.front()->events) {
-        bool common = true;
-        for (auto r : live) {
-            auto it = r->events.find(id);
-            if (it == r->events.end()) { common = false; break; }
-            first = min(first, it->second);
-        }
-        if (common)
-            for (auto r : live) r->lag.push_back(r->events.at(id) - first);
-    }
+    request(c, e, src, r, window);
 }
 
 ns percentile(const Samples& sorted, size_t p) {
@@ -536,16 +607,123 @@ void print_stats(const char* label, const Samples& s) {
            percentile(s,99)/1e3, s.back()/1e3, jitter(s)/1e3);
 }
 
-string rank_ips(vector<Result>& rows, bool ws) {
+double win_rate(const Samples& sorted) {
+    auto wins = upper_bound(sorted.begin(), sorted.end(), 0) - sorted.begin();
+    return sorted.empty() ? 0 : 100.0 * wins / sorted.size();
+}
+
+auto ws_score(const Samples& lag, int faults, double coverage, ns ping) {
+    return tuple{lag.empty(), faults, -lround(coverage * 10),
+                 lag.empty() ? 0 : percentile(lag, 50), lag.empty() ? 0 : percentile(lag, 95),
+                 lag.empty() ? 0 : percentile(lag, 99), -win_rate(lag), ping};
+}
+
+void compare_events(vector<Result>& rows) {
+    vector<Result*> live;
+    for (auto& r : rows) {
+        if (r.events.empty()) continue;
+        live.push_back(&r);
+        ranges::sort(r.events, [](const Event& a, const Event& b) {
+            return tie(a.key, a.stamp) < tie(b.key, b.stamp);
+        });
+        auto duplicates = ranges::unique(r.events, {}, &Event::key);
+        r.events.erase(duplicates.begin(), duplicates.end());
+        r.received += r.events.size();
+        for (auto& event : r.events) r.active.insert(event.key.symbol);
+    }
+    if (live.empty()) return;
+    // Merge sorted, deduplicated streams. Count the union for coverage and
+    // collect latency only on the intersection of all successful connections.
+    vector<size_t> pos(live.size());
+    vector<Samples> round(live.size());
+    size_t total = 0;
+    for (;;) {
+        const Key* key = nullptr;
+        for (size_t i = 0; i < live.size(); ++i) {
+            const auto& events = live[i]->events;
+            if (pos[i] < events.size() && (!key || events[pos[i]].key < *key))
+                key = &events[pos[i]].key;
+        }
+        if (!key) break;
+        ++total;
+        ns first = INT64_MAX;
+        size_t count = 0;
+        for (size_t i = 0; i < live.size(); ++i) {
+            const auto& events = live[i]->events;
+            if (pos[i] < events.size() && events[pos[i]].key == *key) {
+                first = min(first, events[pos[i]++].stamp);
+                ++count;
+            }
+        }
+        if (count != live.size() || count < 2) continue;
+        for (size_t i = 0; i < live.size(); ++i) {
+            auto& r = *live[i];
+            ns lag = r.events[pos[i]-1].stamp - first;
+            round[i].push_back(lag);
+            r.by_symbol[key->symbol].push_back(lag);
+        }
+    }
+    for (auto r : live) r->total += total;
+    if (live.size() == 1) {
+        if (rows.size() == 1) ++live.front()->wins;
+        return;
+    }
+    if (round.front().empty()) return;
+    for (size_t i = 0; i < live.size(); ++i) {
+        auto& lag = round[i];
+        ranges::sort(lag);
+        live[i]->lag.insert(live[i]->lag.end(), lag.begin(), lag.end());
+    }
+    auto score = [&](size_t i) {
+        return ws_score(round[i], 0, 100.0 * live[i]->events.size() / total, live[i]->rtt.back());
+    };
+    size_t best = 0;
+    for (size_t i = 1; i < live.size(); ++i)
+        if (score(i) < score(best)) best = i;
+    for (size_t i = 0; i < live.size(); ++i)
+        if (score(i) == score(best)) ++live[i]->wins;
+}
+
+void print_stream_stats(Result& r, int measure_seconds) {
+    double seconds = measure_seconds * double(r.rtt.size());
+    if (!seconds) return;
+    printf("  %.1f msg/s  %.3f MiB/s  symbols=%zu/%zu  coverage=%.3f%%  rounds won=%d",
+           r.messages / seconds, r.bytes / seconds / 1048576, r.active.size(), r.by_symbol.size(),
+           r.coverage(), r.wins);
+    if (r.lag.empty()) {
+        puts("  win=n/a");
+        return;
+    }
+    printf("  win=%.3f%%\n", win_rate(r.lag));
+    double p50 = 0, p95 = 0, p99 = 0;
+    size_t n = 0;
+    for (auto& samples : r.by_symbol) {
+        if (samples.empty()) continue;
+        ranges::sort(samples);
+        ++n;
+        p50 += percentile(samples, 50);
+        p95 += percentile(samples, 95);
+        p99 += percentile(samples, 99);
+    }
+    printf("  Symbol-weighted [us] n=%zu  p50=%.3f  p95=%.3f  p99=%.3f\n",
+           n, p50/n/1e3, p95/n/1e3, p99/n/1e3);
+}
+
+void rank_ips(vector<Result>& rows, bool ws, int seconds) {
     bool race = ws && rows.size() > 1;
     for (auto& r : rows)
         for (auto s : {&r.tcp, &r.connect, &r.tls, &r.rtt, &r.lag}) ranges::sort(*s);
-    auto score = [race](const Result& r) {
-        auto& s = race ? r.lag : r.rtt;
-        return tuple{s.empty(), r.errors + r.drops, s.empty() ? 0 : percentile(s, 50),
-                     s.empty() ? 0 : percentile(s, 95), r.rtt.empty() ? 0 : percentile(r.rtt, 50)};
-    };
-    ranges::stable_sort(rows, {}, score);
+    if (race) {
+        ranges::stable_sort(rows, {}, [](const Result& r) {
+            return ws_score(r.lag, r.errors + r.drops, r.coverage(),
+                            r.rtt.empty() ? INT64_MAX : percentile(r.rtt, 50));
+        });
+    } else {
+        ranges::stable_sort(rows, {}, [](const Result& r) {
+            return tuple{r.rtt.empty(), r.errors + r.drops, r.rtt.empty() ? 0 : percentile(r.rtt, 50),
+                         r.rtt.empty() ? 0 : percentile(r.rtt, 95)};
+        });
+    }
     printf("\n  %-12s %6s %11s %11s %11s %11s %11s %11s\n",
            "metric [us]", "n", "min", "p50", "p95", "p99", "max", "jitter");
     for (auto& r : rows) {
@@ -555,10 +733,42 @@ string rank_ips(vector<Result>& rows, bool ws) {
         print_stats("TLS", r.tls);
         print_stats(ws ? "WS ping" : "REST RTT", r.rtt);
         print_stats("WS lag", r.lag);
+        if (ws) print_stream_stats(r, seconds);
     }
-    auto& best = rows.front();
-    check(!get<0>(score(best)), race ? "no common events" : "no successful samples");
-    return best.ip;
+}
+
+// Only results from the current group are comparable.
+vector<string> qualifiers(const vector<Result>& rows, size_t places, bool final) {
+    vector<string> passed;
+    for (const auto& r : rows) {
+        if (r.rtt.empty()) continue;
+        if (final && rows.size() > 1 && r.lag.empty()) continue;
+        passed.push_back(r.ip);
+    }
+    if (passed.size() > places) {
+        check(!rows[places - 1].lag.empty(), "no common events to decide qualification");
+        passed.resize(places);
+    }
+    return passed;
+}
+
+struct Stage {
+    size_t groups;
+    int seconds, rounds;
+};
+
+Stage stage_for(size_t count, int final_rounds) {
+    if (count <= 4) return {1, 30, final_rounds};
+    size_t groups = (count + 3) / 4;
+    if (count > 40) return {groups, 5, 1};
+    if (count > 16) return {groups, 10, 1};
+    if (count > 8) return {groups, 15, 1};
+    return {groups, 20, 2};
+}
+
+// Spread the remainder across groups, e.g. 9 -> 3+3+3 instead of 4+4+1.
+size_t group_size(size_t remaining, size_t groups) {
+    return (remaining + groups - 1) / groups;
 }
 
 string updated_hosts(const string& data, const string& host, const string& ip) {
@@ -663,25 +873,196 @@ void self_test() {
     check(recent_ips(json(history).get<History>(), 90000) == set<string>{"192.0.2.1"}, "DNS cache age");
     Samples s{1, 2, 3, 4};
     check(percentile(s, 50) == 2 && percentile(s, 99) == 4 && jitter(s) == sqrt(1.25), "stats");
-    vector<Result> rows(2);
-    rows[0].events = {{1, 100}, {2, 120}, {3, 200}};
-    rows[1].events = {{1, 107}, {2, 119}};
+    ifstream config("config.json");
+    auto urls = json::parse(config);
+    size_t sizes[] = {49, 49, 20};
+    for (auto& m : markets) {
+        for (bool depth : {false, true}) {
+            auto e = parse_url(urls.at(string(m.endpoint)), &m, depth);
+            check(e.symbols.size() == sizes[&m - markets] && e.streams.size() == e.symbols.size(), "pairs");
+            check(e.path.starts_with("/stream?streams=") &&
+                  e.path.ends_with("&timeUnit=microsecond") == (m.endpoint == "spot-ws") &&
+                  ranges::count(e.path, '/') == int(m.pairs.size()), "combined URL");
+            simdjson::ondemand::parser parser;
+            for (size_t i = 0; i < e.streams.size(); ++i) {
+                check(e.streams[i].ends_with(depth ? "@depth@100ms" : "@trade"), "stream suffix");
+                string text = R"({"stream":")" + e.streams[i] + R"(","data":{"s":")" + string(m.pairs[i]) +
+                    (depth ? R"(","U":1,"u":7,"b":[["3","4"]],"a":[]}})" : R"(","t":7}})");
+                for (int j = 0; j < 1000; ++j)
+                    check(parse_event(parser, text, e) == Key{i, depth ? 1u : 0u, 7}, "event parser");
+            }
+        }
+    }
+    vector<Result> rows(3);
+    for (auto& r : rows) {
+        r.rtt = {10};
+        r.by_symbol.resize(2);
+    }
+    rows[0].events = {{{0,0,1},100}, {{1,0,1},120}, {{0,2,3},200}, {{0,0,1},110}};
+    rows[1].events = {{{0,0,1},107}, {{1,0,1},119}, {{0,1,3},200}};
     compare_events(rows);
-    ranges::sort(rows[0].lag);
-    ranges::sort(rows[1].lag);
-    check(rows[0].lag == Samples{0, 1} && rows[1].lag == Samples{0, 7}, "event comparison");
+    check(rows[0].lag == Samples{0,1} && rows[1].lag == Samples{0,7}, "event comparison");
+    check(rows[0].coverage() == 75 && rows[0].wins == 1 && rows[2].lag.empty(), "coverage and failed IP");
+    check(ws_score({0,1},0,99.99,10) < ws_score({0,7},0,100,10) &&
+          ws_score({0,0},1,100,10) > ws_score({1,1},0,100,10), "ranking");
+    rows[1].events = rows[0].events;
+    compare_events(rows);
+    check(rows[0].wins == 2 && rows[1].wins == 1, "round tie");
+    rows[0].events = {{{0,1,7},100}};
+    rows[1].events = {{{0,2,7},101}};
+    for (auto& r : rows) r.lag.clear();
+    compare_events(rows);
+    check(rows[0].lag.empty() && rows[1].lag.empty(), "different depth ranges");
+    check(qualifiers(rows, 1, true).empty(), "no winner without common events");
+    rows[2].rtt.clear();
+    check(qualifiers(rows, 2, false).size() == 2, "failed IP eliminated");
+    rows[0].ip = "winner";
+    rows[0].lag = {0};
+    rows[1].lag = {1};
+    check(qualifiers(rows, 1, true) == vector<string>{"winner"}, "final winner");
+    for (size_t count = 1; count <= 300; ++count) {
+        size_t left = count;
+        while (left > 4) {
+            auto stage = stage_for(left, 7);
+            size_t remaining = left, passed = 0;
+            for (size_t groups = stage.groups; groups; --groups) {
+                size_t n = group_size(remaining, groups);
+                check(n >= 2 && n <= 4, "WS group size");
+                remaining -= n;
+                passed += n == 2 ? 1 : 2;
+            }
+            check(!remaining && passed < left && passed >= 2, "tournament progress");
+            left = passed;
+        }
+        check(stage_for(left, 7).rounds == 7, "final rounds");
+    }
+    Window window{2, 30};
+    window.ready();
+    check(window.start == 0, "premature start");
+    window.ready();
+    check(window.start > now(), "missing warm-up");
     Frame f{};
     string data = "\x81\x03" "ab";
-    check(!next_frame(data, f), "partial frame");
+    string_view view = data;
+    check(!next_frame(view, f), "partial frame");
     data += "c\x89\x01x";
-    check(next_frame(data, f) && f.data == "abc" && next_frame(data, f) && f.opcode == 9 &&
-          f.data == "x" && data.empty(), "coalesced frames");
+    view = data;
+    check(next_frame(view, f) && f.data == "abc" && next_frame(view, f) && f.opcode == 9 &&
+          f.data == "x" && view.empty(), "coalesced frames");
+    data = string("\x01\x7f\0\0\0\0\0\1\0\0",10) + string(65536,'a') + "\x80\x01x";
+    view = data;
+    check(next_frame(view, f) && !f.fin && f.data.size() == 65536 &&
+          next_frame(view, f) && f.fin && f.opcode == 0 && f.data == "x", "large fragmented WS");
     string hosts = "127.0.0.1 localhost\r\n1.2.3.4 other.test # BINANCE-EDGE\n";
     string entry = "1.1.1.1 api.test # BINANCE-EDGE\n";
     check(updated_hosts(hosts, "api.test", "1.1.1.1") == hosts + entry, "add host");
     check(updated_hosts(hosts + entry + entry + "# end", "api.test", "2.2.2.2") ==
           hosts + "2.2.2.2 api.test # BINANCE-EDGE\n# end", "replace only own entries");
     cout << "OK\n";
+}
+
+// Reserve a whole round, never stagger competing IPs. Charge it at completion
+// so even late connection attempts stay inside the rolling five-minute budget.
+struct SpotLimit {
+    deque<chrono::steady_clock::time_point> attempts;
+    void wait(size_t count) {
+        check(count <= 300, "Spot WS: over 300 IPs in one round");
+        while (attempts.size() + count > 300) {
+            auto until = attempts.front() + 5min;
+            if (until > chrono::steady_clock::now()) {
+                cout << "Waiting for Spot connection budget\n" << flush;
+                this_thread::sleep_until(until);
+            }
+            attempts.pop_front();
+        }
+    }
+};
+
+vector<Result> measure_group(SSL_CTX* ctx, const Endpoint& e, const Source& src,
+                             span<const string> ips, int rounds, int seconds, SpotLimit& limit) {
+    check(!e.ws || ips.size() <= 4, "too many concurrent WS connections");
+    vector<Result> rows;
+    for (auto& ip : ips) {
+        auto& r = rows.emplace_back();
+        r.ip = ip;
+        r.by_symbol.resize(e.symbols.size());
+    }
+    bool spot = e.ws && e.host == "stream.binance.com";
+    for (int i = 0; i < rounds; ++i) {
+        if (spot) limit.wait(rows.size());
+        cout << "Round " << i + 1 << "/" << rounds << '\n' << flush;
+        Window window{rows.size(), seconds};
+        vector<jthread> workers;
+        for (auto& r : rows) {
+            r.events.clear();
+            try {
+                workers.emplace_back([&] {
+                    Window* pending = e.ws ? &window : nullptr;
+                    try {
+                        probe(ctx, e, src, r, pending);
+                    } catch (const exception& ex) {
+                        if (pending) pending->ready();
+                        r.events.clear();
+                        if (dynamic_cast<const Disconnect*>(&ex)) ++r.drops;
+                        else ++r.errors;
+                        cerr << r.ip + ": " + ex.what() + "\n";
+                    }
+                });
+            } catch (const system_error& ex) {
+                window.ready();
+                ++r.errors;
+                cerr << r.ip << ": " << ex.what() << '\n';
+            }
+        }
+        workers.clear();
+        if (spot) limit.attempts.insert(limit.attempts.end(), rows.size(), chrono::steady_clock::now());
+        if (e.ws) compare_events(rows);
+        if (i + 1 < rounds) this_thread::sleep_for(250ms);
+    }
+    rank_ips(rows, e.ws, seconds);
+    return rows;
+}
+
+string benchmark(SSL_CTX* ctx, const Endpoint& e, const Source& src,
+                 const set<string>& ips, int rounds, SpotLimit& limit) {
+    vector<string> pool(ips.begin(), ips.end());
+    if (!e.ws) {
+        auto rows = measure_group(ctx, e, src, pool, rounds, 0, limit);
+        check(!rows.front().rtt.empty(), "no successful samples");
+        return rows.front().ip;
+    }
+
+    mt19937 rng(random_device{}());
+    for (int stage = 1; ; ++stage) {
+        auto [groups, seconds, repeats] = stage_for(pool.size(), rounds);
+        bool final = groups == 1;
+        if (!final) ranges::shuffle(pool, rng);
+        cout << (final ? "Final" : "Stage " + to_string(stage)) << "  IPs=" << pool.size()
+             << "  groups=" << groups << "  " << repeats << " x " << seconds << "s\n";
+        vector<string> next;
+        span<const string> remaining(pool);
+        for (size_t i = 0; i < groups; ++i) {
+            size_t n = group_size(remaining.size(), groups - i);
+            auto group = remaining.first(n);
+            remaining = remaining.subspan(n);
+            cout << "Group " << i + 1 << "/" << groups;
+            for (auto& ip : group) cout << "  " << ip;
+            cout << '\n';
+            auto rows = measure_group(ctx, e, src, group, repeats, seconds, limit);
+            auto passed = qualifiers(rows, final || n == 2 ? 1 : 2, final);
+            if (final) {
+                check(!passed.empty(), n > 1 ? "no common events in final" : "no successful samples");
+                return passed.front();
+            }
+            cout << "Qualified:";
+            if (passed.empty()) cout << " none";
+            for (auto& ip : passed) cout << "  " << ip;
+            cout << '\n';
+            next.insert(next.end(), passed.begin(), passed.end());
+        }
+        check(next.size() >= 2, "not enough successful IPs for a final");
+        pool = move(next);
+    }
 }
 
 int main(int argc, char** argv) try {
@@ -699,9 +1080,9 @@ int main(int argc, char** argv) try {
         string arg = argv[i];
         if (arg == "--self-test") { self_test(); return 0; }
         if (arg == "--help") {
-            cout << "mercurius --endpoint NAME [--rounds N] [--timestamp app|kernel|nic] "
+            cout << "mercurius [--endpoint NAME] [--rounds N] [--timestamp app|kernel|nic] "
                     "[--interface IFACE] [--write-host] [--discover-secs N | --use-cache]\n"
-                    "mercurius --endpoint NAME --discover-only [--discover-secs N]\n"
+                    "mercurius [--endpoint NAME] --discover-only [--discover-secs N]\n"
                     "mercurius --restore-host\n";
             return 0;
         }
@@ -723,55 +1104,80 @@ int main(int argc, char** argv) try {
     check(!only || !write, "--discover-only cannot write /etc/hosts");
     check(!use_cache || (!only && !seconds), "--use-cache conflicts with discovery");
     if (only && !seconds) seconds = 300;
-    if (!rounds) rounds = seconds || use_cache ? 1 : 5;
     ifstream config("config.json");
     check(config.good(), "cannot open config.json");
     auto urls = json::parse(config);
-    check(urls.contains(endpoint), "select --endpoint from config.json: " + urls.dump(2));
-    string url = urls.at(endpoint);
-    Endpoint e = parse_url(url);
-    if (!only) setup(src);
-    cout << (use_cache ? "Cache " : "DNS ") << e.host << '\n';
+    vector<const Market*> selected;
+    for (auto& m : markets)
+        if (endpoint.empty() || endpoint == m.endpoint) selected.push_back(&m);
+    if (selected.empty()) {
+        check(urls.contains(endpoint), "unknown endpoint: " + endpoint);
+        selected.push_back(nullptr); // REST
+    }
+    bool ws = selected.front() != nullptr;
+    check(!write || !ws, "--write-host requires a REST endpoint");
+    if (!rounds) rounds = !ws && (seconds || use_cache) ? 1 : 5;
+    unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(nullptr, SSL_CTX_free);
+    if (!only) {
+        setup(src);
+        ctx.reset(SSL_CTX_new(TLS_client_method()));
+        check(ctx && SSL_CTX_set_default_verify_paths(ctx.get()), "TLS trust store");
+        SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+        cout << "timestamp=" << src.mode << (ws ? "  final rounds=" : "  rounds=") << rounds << '\n';
+    }
     dns_check(ares_library_init(ARES_LIB_INIT_ALL));
-    auto ips = discover(e.host, seconds, use_cache);
-    ares_library_cleanup();
-    check(!ips.empty(), "no DNS A records");
-    cout << ips.size() << " unique IPv4 addresses\n";
-    for (auto& ip : ips) cout << "  " << ip << '\n';
-    if (only) return 0;
-    if (e.host == "stream.binance.com" && (seconds || use_cache))
-        check(ips.size() * rounds <= 300, "Spot WS: over 300 connection attempts, reduce rounds or IPs");
-    vector<Result> rows;
-    for (auto& ip : ips) rows.emplace_back().ip = ip;
-    cout << url + (e.stream.empty() ? "ping" : e.stream) << "  timestamp=" << src.mode
-         << "  rounds=" << rounds << '\n';
-    unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
-    check(ctx && SSL_CTX_set_default_verify_paths(ctx.get()), "TLS trust store");
-    SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
-    for (int i = 0; i < rounds; ++i) {
-        cout << "Round " << i + 1 << "/" << rounds << '\n' << flush;
-        vector<jthread> workers;
-        for (auto& r : rows) workers.emplace_back([&] {
-            r.events.clear();
-            try {
-                probe(ctx.get(), e, src, r);
-            } catch (const exception& ex) {
-                r.events.clear();
-                if (dynamic_cast<const Disconnect*>(&ex)) ++r.drops;
-                else ++r.errors;
-                cerr << r.ip + ": " + ex.what() + "\n";
+    SpotLimit limit;
+    nlohmann::ordered_json results = nlohmann::ordered_json::object();
+    bool failed = false;
+    for (auto market : selected) {
+        string name = market ? string(market->endpoint) : endpoint;
+        string prefix = market ? string(market->prefix) : "";
+        if (market && !only) {
+            results[prefix + "TradeIp"] = "";
+            results[prefix + "DepthIp"] = "";
+        }
+        try {
+            string url = urls.at(name);
+            auto e = parse_url(url, market);
+            cout << (use_cache ? "Cache " : "DNS ") << e.host << '\n';
+            auto ips = discover(e.host, seconds, use_cache);
+            check(!ips.empty(), "no DNS A records");
+            cout << ips.size() << " unique IPv4 addresses\n";
+            for (auto& ip : ips) cout << "  " << ip << '\n';
+            if (only) continue;
+            if (!market) {
+                string winner = benchmark(ctx.get(), e, src, ips, rounds, limit);
+                cout << "Winner: " << winner << "  " << e.host << '\n';
+                if (write) {
+                    change_hosts(e.host, winner);
+                    cout << "Updated /etc/hosts\n";
+                }
+                continue;
             }
-        });
-        workers.clear();
-        compare_events(rows);
-        if (i + 1 < rounds) this_thread::sleep_for(250ms);
+            for (bool depth : {false, true}) {
+                string field = prefix + (depth ? "DepthIp" : "TradeIp");
+                try {
+                    if (depth) e = parse_url(url, market, true);
+                    cout << field << "  symbols=" << e.symbols.size() << '\n';
+                    results[field] = benchmark(ctx.get(), e, src, ips, rounds, limit);
+                } catch (const exception& ex) {
+                    failed = true;
+                    cerr << field << ": " << ex.what() << '\n';
+                }
+            }
+        } catch (const exception& ex) {
+            failed = true;
+            cerr << name << ": " << ex.what() << '\n';
+        }
     }
-    string winner = rank_ips(rows, !e.stream.empty());
-    cout << "Winner: " << winner << "  " << e.host << '\n';
-    if (write) {
-        change_hosts(e.host, winner);
-        cout << "Updated /etc/hosts\n";
+    ares_library_cleanup();
+    if (!results.empty()) {
+        cout << "\nUnhuman winners\n";
+        for (auto& [field, ip] : results.items())
+            printf("  %-24s %s\n", field.c_str(), ip == "" ? "unavailable" : ip.get_ref<const string&>().c_str());
+        cout << "\nsCfg\n" << results.dump(4) << '\n';
     }
+    return failed ? 1 : 0;
 } catch (const exception& ex) {
     cerr << "Error: " << ex.what() << '\n';
     return 1;

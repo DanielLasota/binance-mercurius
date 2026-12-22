@@ -67,6 +67,9 @@ unpack https://github.com/c-ares/c-ares/releases/download/v1.34.9/c-ares-1.34.9.
 unpack https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz \
     42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa json-3.12.0
 
+unpack https://codeload.github.com/simdjson/simdjson/tar.gz/refs/tags/v3.12.3 \
+    d0af071f2f4187d8b26b556e83ef832b634bd5feb4e2f537b9dabbd334d4e334 simdjson-3.12.3
+
 prefix=$deps/local
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-2}
@@ -78,6 +81,11 @@ cmake --install "$deps/ares-build"
 cmake -S "$deps/json-3.12.0" -B "$deps/json-build" -DCMAKE_CXX_COMPILER=gcc14-g++ \
     -DCMAKE_INSTALL_PREFIX="$prefix" -DJSON_BuildTests=OFF -DJSON_Install=ON
 cmake --install "$deps/json-build"
+
+cmake -S "$deps/simdjson-3.12.3" -B "$deps/simd-build" -DCMAKE_CXX_COMPILER=gcc14-g++ \
+    -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+cmake --build "$deps/simd-build"
+cmake --install "$deps/simd-build"
 
 build=build-aws/$cxx
 cmake -S . -B "$build" -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_PREFIX_PATH="$prefix" "${flags[@]}"

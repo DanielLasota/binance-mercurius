@@ -22,7 +22,7 @@ do repozytorium Intela.
   same pakiety oneAPI z zależnościami zajęły około 3,1 GiB po instalacji.
 - **Graviton (aarch64)** — skrypt wybiera GCC 14.
 
-Skrypt sprawdza SHA-256 pobranych archiwów CMake, c-ares i nlohmann/json.
+Skrypt sprawdza SHA-256 pobranych archiwów CMake, c-ares, simdjson i nlohmann/json.
 Zależności projektu oraz wyniki kompilacji trafiają do `build-aws/`.
 Po udanym CTest plik `build-aws/mercurius` wskazuje na ostatnią przetestowaną
 wersję. Po `git pull` ponownie uruchom skrypt z wybraną opcją kompilatora.
@@ -37,7 +37,7 @@ Sprawdź [wymagania AWS dla PHC i ENA](https://docs.aws.amazon.com/AWSEC2/latest
 ## Ręczna kompilacja na Linuksie
 
 Linux, C++23. Wymaga CMake, pkg-config, OpenSSL 3 z systemowym magazynem CA,
-c-ares >= 1.28 z obsługą wątków i nagłówków nlohmann/json.
+c-ares >= 1.28 z obsługą wątków, nlohmann/json i simdjson (testowano 3.12.3).
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -49,12 +49,42 @@ ctest --test-dir build --output-on-failure
 ## Składnia
 
 ```text
-./build-aws/mercurius --endpoint <nazwa> [opcje]
+./build-aws/mercurius [--endpoint <nazwa>] [opcje]
 ```
 
 Po ręcznej kompilacji użyj `./build/mercurius` zamiast `./build-aws/mercurius`.
 Program czyta `config.json` z bieżącego katalogu. CMake kopiuje go również
 do katalogu budowania.
+
+## Wynik dla Unhuman
+
+Bez `--endpoint` program bada kolejno Spot, USD-M i COIN-M. Na każdym rynku
+raz zbiera adresy IP, po czym osobno mierzy Trade i Depth na tej samej puli.
+Każdy strumień ma osobny turniej. Jednocześnie działają maksymalnie cztery
+połączenia WS, każde ze wszystkimi parami rynku.
+
+```bash
+./build-aws/mercurius --timestamp kernel
+sudo ./build-aws/mercurius --timestamp nic --interface ens5
+```
+
+Na końcu program wypisuje tabelę i obiekt JSON. Wklej jego pola do istniejącego
+`sCfg` w Unhuman. Zachowaj pozostałe ustawienia.
+
+| Rynek | Pary | Trade | Depth |
+|---|---:|---|---|
+| Spot | 49 | `spotTradeIp` | `spotDepthIp` |
+| USD-M | 49 | `usdMFuturesTradeIp` | `usdMFuturesDepthIp` |
+| COIN-M | 20 | `coinMFuturesTradeIp` | `coinMFuturesDepthIp` |
+
+Wybór jednego rynku WS ogranicza JSON do jego dwóch pól. To samo IP może
+wygrać kilka pomiarów. Brak wyniku pozostawia puste pole i oznacza kod wyjścia 1.
+Pozostałe pomiary trwają dalej. Program nie zapisuje konfiguracji Unhuman.
+
+Zestawy w `Pairs.hpp` są stałe. Spot i USD-M odpowiadają listom Unhuman.
+COIN-M obejmuje do 50 aktywnych perpetual według liczby transakcji z 24 h
+(w chwili wyboru dostępnych było 20). Po zmianie instrumentów zaktualizuj
+listy i test liczebności. Przy małym ruchu część symboli może nie wysłać zdarzeń.
 
 ## Endpointy
 
@@ -75,11 +105,11 @@ do katalogu budowania.
 | `--timestamp kernel` | Timestamp jądra Linux |
 | `--timestamp nic` | Sprzętowy timestamp karty sieciowej |
 | `--interface ens5` | Interfejs wymagany w trybie `nic`. Zastąp `ens5` nazwą swojego interfejsu. |
-| `--rounds 10` | Liczba rund (domyślnie 5, z `--discover-secs` lub `--use-cache` jedna) |
+| `--rounds 10` | Liczba rund finału WS lub pomiaru REST (domyślnie 5, dla REST z `--discover-secs` lub `--use-cache` jedna) |
 | `--discover-only` | Tylko zbieranie IPv4 do pliku, domyślnie do 300 s |
 | `--discover-secs 60` | Budżet czasu na DNS. Bez `--discover-only` potem mierzy IP z tego przebiegu |
 | `--use-cache` | Benchmark adresów widzianych w ostatnich 24 h, bez zapytań DNS |
-| `--write-host` | Jednorazowy backup i zapis zwycięskiego IP do `/etc/hosts` |
+| `--write-host` | Tylko REST. Jednorazowy backup i zapis zwycięskiego IP do `/etc/hosts` |
 | `--restore-host` | Przywrócenie całego pliku z `/etc/hosts.bak` |
 | `--self-test` | Testy wewnętrzne |
 | `--help` | Pomoc |
@@ -102,7 +132,7 @@ sudo ./build-aws/mercurius --endpoint usdm-ws --timestamp nic --interface ens5
 ./build-aws/mercurius --endpoint usdm-rest --timestamp kernel --rounds 20
 
 # Benchmark i zapis zwycięzcy
-sudo ./build-aws/mercurius --endpoint usdm-ws --timestamp kernel --write-host
+sudo ./build-aws/mercurius --endpoint usdm-rest --timestamp kernel --write-host
 
 # Przywrócenie backupu
 sudo ./build-aws/mercurius --restore-host
@@ -147,21 +177,6 @@ sudo ./build-aws/mercurius \
   --rounds 1
 ```
 
-### 4. Benchmark z zapisem zwycięzcy do `/etc/hosts`
-
-Jeśli chcesz automatycznie przypisać zwycięskie IP, wykonaj ten krok **zamiast
-kroku 3**. Polecenie uruchamia nowy pomiar i zapisuje jego zwycięzcę.
-
-```bash
-sudo ./build-aws/mercurius \
-  --endpoint spot-ws \
-  --use-cache \
-  --timestamp nic \
-  --interface enp39s0 \
-  --rounds 1 \
-  --write-host
-```
-
 ### Alternatywnie — zbieranie IP i benchmark jednym poleceniem
 
 Zamiast kroków 2 i 3 możesz zebrać adresy i od razu zmierzyć tylko te IP,
@@ -194,34 +209,70 @@ w sekundach) i `seen_count` (liczba odpowiedzi zawierających IP).
 Uruchamiaj jeden zapisujący proces na host. Okno 24 h dla `--use-cache`
 jest kryterium wyboru kandydatów do pomiaru. Adres mógł już zniknąć z DNS.
 
-Przy `--discover-secs` i `--use-cache` dla `stream.binance.com` program
-odrzuca benchmark powyżej 300 prób (IP × rundy). [Limit Binance](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#websocket-limits)
-obejmuje wszystkie próby z jednego IP w ciągu 5 minut, także z innych
-uruchomień i procesów. Samo zbieranie DNS nie otwiera połączeń WS.
+Dla `stream.binance.com` program uwzględnia obydwa strumienie w jednym
+[limicie Spot](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#websocket-limits)
+300 prób na 5 minut. Każdą rundę liczy od jej zakończenia i w razie potrzeby
+czeka przed kolejną.
+Limit Binance obejmuje także inne procesy i uruchomienia z tego IP, których
+Mercurius nie widzi. Samo zbieranie DNS nie otwiera połączeń WS.
+
+## Turniej WebSocket
+
+Przed każdym etapem eliminacji program losuje grupy o zbliżonej wielkości
+i mierzy je kolejno. Z grupy trzech lub czterech IP awansują dwa najlepsze,
+z pary jedno. Przykładowo pięć adresów dzieli się na grupy po trzy i dwa.
+Awansować mogą tylko adresy z udaną próbą. Jeśli o awansie musi rozstrzygnąć
+opóźnienie, a brakuje wspólnych próbek, strumień kończy się bez wyniku.
+Każdy etap zaczyna z czystymi statystykami.
+
+| IP na początku etapu | Rundy na grupę | Pomiar w rundzie |
+|---|---:|---:|
+| 41 i więcej | 1 | 5 s |
+| 17–40 | 1 | 10 s |
+| 9–16 | 1 | 15 s |
+| 5–8 | 2 | 20 s |
+| 1–4 (finał) | `--rounds`, domyślnie 5 | 30 s |
+
+Przy 100 IP i udanych próbach kolejne etapy obejmują 100 → 50 → 26 → 14 → 8 → 4 IP.
+Z rozgrzewkami daje to około 12 minut na jeden strumień plus czas zestawiania
+połączeń, DNS, przerwy i ewentualne oczekiwanie na limit Spot.
+Przy maksymalnie czterech IP program od razu przechodzi do finału.
+O przypisaniu połączeń do kolejek RX decyduje RSS karty sieciowej.
+Kilka połączeń może trafić do tej samej kolejki.
 
 ## Pomiar
 
 Zapytania DNS pomijają lokalny cache c-ares i plik hosts.
-Każda runda otwiera równolegle nowe połączenie
-do każdego unikalnego IPv4. SNI, weryfikacja certyfikatu i HTTP Host
+Każda runda otwiera równolegle nowe połączenia do IP bieżącej grupy WS
+lub wszystkich kandydatów REST. SNI, weryfikacja certyfikatu i HTTP Host
 używają nazwy z URL.
 
 - `connect` i `TLS` mierzą czas wywołań zegarem monotonicznym. `TCP_INFO`
   to wygładzony RTT jądra po handshake TLS.
 - `REST RTT` mierzy czas od wysłania GET do odbioru odpowiedzi `{}` z `ping`.
-- `WS ping` mierzy Ping/Pong. Program zbiera dane przez około 2 s na rundę.
-  Jeśli nadal czeka na Pong, wydłuża okno do 5 s. Subskrybuje
-  `btcusdt@bookTicker` (COIN-M używa `btcusd_perp@bookTicker`).
-  `WS lag` to opóźnienie względem pierwszego odbiorcy tej samej aktualizacji
-  `u`. Wliczane są tylko aktualizacje wspólne dla wszystkich udanych
-  połączeń w rundzie. Zera oznaczają pierwsze miejsce lub remis.
+- `WS ping` mierzy Ping/Pong. Po zakończeniu prób połączenia w grupie
+  następują 3 s rozgrzewki, potem wspólne okno pomiaru zgodnie z tabelą.
+- Combined streams używają `@trade` i `@depth@100ms` na adresach z
+  `config.json`. Spot dodaje `&timeUnit=microsecond`. Nie pobieramy snapshotów.
+- `WS lag` mierzy różnicę względem pierwszego odbiorcy tego samego zdarzenia.
+  Kluczem jest symbol oraz `t` dla Trade lub para `U`, `u` dla Depth. Liczy się
+  pierwsza kopia zdarzenia wspólnego dla wszystkich udanych połączeń rundy.
+  Potrzeba co najmniej dwóch takich połączeń. Przy jednym kandydacie wystarczy
+  poprawna próba, bez wyliczania opóźnienia względnego.
 
-Wyniki są w mikrosekundach. Percentyle używają metody nearest rank,
-jitter to odchylenie standardowe populacji. Najpierw liczy się najmniejsza
-suma błędów i rozłączeń, następnie p50 i p95 REST RTT lub WS lag.
-Remis WS rozstrzyga p50 Ping/Pong. Bez wspólnych próbek dla wielu IP
-nie ma zwycięzcy WS. Przy jednym IP wystarcza udana próba WS.
-Przy pięciu próbkach p95 i p99 są równe maksimum.
+Czasy są w mikrosekundach. Percentyle stosują nearest rank, jitter to odchylenie
+standardowe populacji. W `WS lag` każde zdarzenie ma równą wagę.
+`Symbol-weighted` to średnia percentyli obliczonych oddzielnie dla symboli
+ze wspólnymi próbkami. `win` uwzględnia wszystkie remisy na pierwszym miejscu.
+`coverage` porównuje unikalne zdarzenia IP z sumą zbiorów zdarzeń w jego
+udanych rundach. Przepustowość podaje liczbę wiadomości i MiB treści JSON
+na sekundę pomiaru. `symbols` pokazuje liczbę aktywnych par względem listy.
+
+W rankingu WS wymagane są próbki. Dalej decydują kolejno najmniejsza suma
+błędów i rozłączeń, największe pokrycie zaokrąglone do 0,1 punktu procentowego,
+najniższe p50, p95 i p99 `WS lag`, największy udział wygranych zdarzeń
+i najniższe p50 Ping/Pong. Liczba wygranych rund pokazuje stabilność wyniku.
+Dla REST decydują błędy i rozłączenia, następnie p50 i p95 RTT.
 
 ## Timestamp odbioru
 
