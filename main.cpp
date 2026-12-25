@@ -67,7 +67,8 @@ struct Fd {
 
 struct Endpoint {
     string host, authority, path;
-    bool ws = false, depth = false;
+    bool ws = false, depth = false, spot = false;
+    bool use_event_time() const { return spot && depth; }
     unordered_map<string_view, size_t> symbols;
     vector<string> streams;
 };
@@ -99,7 +100,8 @@ Endpoint parse_url(string url, const Market* market = nullptr, bool depth = fals
         e.symbols.emplace(symbol, e.streams.size());
         e.streams.push_back(move(stream));
     }
-    if (market->endpoint == "spot-ws") e.path += "&timeUnit=microsecond";
+    e.spot = market->endpoint == "spot-ws";
+    if (e.spot) e.path += "&timeUnit=microsecond";
     return e;
 }
 
@@ -244,12 +246,13 @@ ns now(clockid_t clock = CLOCK_MONOTONIC) {
 
 struct Source {
     string mode = "app", device;
+    bool t_diff = false;
     Fd phc;
     clockid_t clock = CLOCK_MONOTONIC;
 };
 
 void setup(Source& src) {
-    if (src.mode == "kernel") src.clock = CLOCK_REALTIME;
+    if (src.mode == "kernel" || (src.mode == "app" && src.t_diff)) src.clock = CLOCK_REALTIME;
     if (src.mode != "nic") {
         check(src.device.empty() && (src.mode == "kernel" || src.mode == "app"),
               "use --timestamp app|kernel or --timestamp nic --interface IFACE");
@@ -326,7 +329,7 @@ void receive(Connection& c, const Source& src) {
     for (;;) {
         int n = SSL_read(c.ssl.get(), data, sizeof data);
         if (n > 0) {
-            if (src.mode == "app") c.stamp = now();
+            if (src.mode == "app") c.stamp = now(src.clock);
             c.buffer.append(data, n);
             check(c.buffer.size() <= (4u << 20) + sizeof data + 10, "oversized message");
             return;
@@ -426,7 +429,7 @@ struct Window {
     }
 };
 
-Key parse_event(simdjson::ondemand::parser& parser, string& text, const Endpoint& e) {
+Event parse_event(simdjson::ondemand::parser& parser, string& text, const Endpoint& e, ns rx, bool t_diff) {
     if (text.capacity() < text.size() + simdjson::SIMDJSON_PADDING)
         text.reserve(text.size() + simdjson::SIMDJSON_PADDING);
     auto doc = parser.iterate(text).value();
@@ -434,9 +437,15 @@ Key parse_event(simdjson::ondemand::parser& parser, string& text, const Endpoint
     auto data = doc["data"].get_object().value();
     auto symbol = e.symbols.at(data["s"].get_string().value());
     check(stream == e.streams[symbol], "unexpected stream");
-    if (!e.depth) return {symbol, 0, data["t"].get_uint64().value()};
+    if (t_diff) {
+        auto timestamp = data[e.use_event_time() ? "E" : "T"].get_int64().value();
+        ns scale = e.spot ? 1'000 : 1'000'000;
+        check(timestamp > 0 && timestamp <= INT64_MAX / scale && rx >= 0, "invalid WS timestamp");
+        return {{symbol, 0, 0}, rx - timestamp * scale};
+    }
+    if (!e.depth) return {{symbol, 0, data["t"].get_uint64().value()}, rx};
     auto first = data["U"].get_uint64().value();
-    return {symbol, first, data["u"].get_uint64().value()};
+    return {{symbol, first, data["u"].get_uint64().value()}, rx};
 }
 
 ns elapsed(ns start, ns end) {
@@ -481,9 +490,9 @@ void websocket(Connection& c, const Source& src, const Endpoint& e, Result& r, W
             text += f.data;
             fragmented = !f.fin;
             if (fragmented) continue;
-            auto key = parse_event(parser, text, e);
+            auto event = parse_event(parser, text, e, c.stamp, src.t_diff);
             if (begin && t >= begin) {
-                r.events.push_back({key, c.stamp});
+                r.events.push_back(event);
                 bytes += text.size();
             }
             text.clear();
@@ -612,30 +621,14 @@ double win_rate(const Samples& sorted) {
     return sorted.empty() ? 0 : 100.0 * wins / sorted.size();
 }
 
-auto ws_score(const Samples& lag, int faults, double coverage, ns ping) {
+auto ws_score(const Samples& lag, int faults, double coverage, ns ping, bool t_diff = false) {
     return tuple{lag.empty(), faults, -lround(coverage * 10),
                  lag.empty() ? 0 : percentile(lag, 50), lag.empty() ? 0 : percentile(lag, 95),
-                 lag.empty() ? 0 : percentile(lag, 99), -win_rate(lag), ping};
+                 lag.empty() ? 0 : percentile(lag, 99), t_diff ? 0.0 : -win_rate(lag), ping};
 }
 
-void compare_events(vector<Result>& rows) {
-    vector<Result*> live;
-    for (auto& r : rows) {
-        if (r.events.empty()) continue;
-        live.push_back(&r);
-        ranges::sort(r.events, [](const Event& a, const Event& b) {
-            return tie(a.key, a.stamp) < tie(b.key, b.stamp);
-        });
-        auto duplicates = ranges::unique(r.events, {}, &Event::key);
-        r.events.erase(duplicates.begin(), duplicates.end());
-        r.received += r.events.size();
-        for (auto& event : r.events) r.active.insert(event.key.symbol);
-    }
-    if (live.empty()) return;
-    // Merge sorted, deduplicated streams. Count the union for coverage and
-    // collect latency only on the intersection of all successful connections.
+size_t relative_samples(vector<Result*>& live, vector<Samples>& round) {
     vector<size_t> pos(live.size());
-    vector<Samples> round(live.size());
     size_t total = 0;
     for (;;) {
         const Key* key = nullptr;
@@ -664,9 +657,40 @@ void compare_events(vector<Result>& rows) {
         }
     }
     for (auto r : live) r->total += total;
-    if (live.size() == 1) {
-        if (rows.size() == 1) ++live.front()->wins;
-        return;
+    return total;
+}
+
+void compare_events(vector<Result>& rows, bool t_diff = false) {
+    vector<Result*> live;
+    for (auto& r : rows) {
+        if (r.events.empty()) continue;
+        live.push_back(&r);
+        for (auto& event : r.events) r.active.insert(event.key.symbol);
+        if (t_diff) continue;
+        ranges::sort(r.events, [](const Event& a, const Event& b) {
+            return tie(a.key, a.stamp) < tie(b.key, b.stamp);
+        });
+        auto duplicates = ranges::unique(r.events, {}, &Event::key);
+        r.events.erase(duplicates.begin(), duplicates.end());
+        r.received += r.events.size();
+    }
+    if (live.empty()) return;
+    vector<Samples> round(live.size());
+    size_t total = 0;
+    if (t_diff) {
+        for (size_t i = 0; i < live.size(); ++i) {
+            auto& r = *live[i];
+            for (auto& event : r.events) {
+                round[i].push_back(event.stamp);
+                r.by_symbol[event.key.symbol].push_back(event.stamp);
+            }
+        }
+    } else {
+        total = relative_samples(live, round);
+        if (live.size() == 1) {
+            if (rows.size() == 1) ++live.front()->wins;
+            return;
+        }
     }
     if (round.front().empty()) return;
     for (size_t i = 0; i < live.size(); ++i) {
@@ -675,7 +699,7 @@ void compare_events(vector<Result>& rows) {
         live[i]->lag.insert(live[i]->lag.end(), lag.begin(), lag.end());
     }
     auto score = [&](size_t i) {
-        return ws_score(round[i], 0, 100.0 * live[i]->events.size() / total, live[i]->rtt.back());
+        return ws_score(round[i], 0, t_diff ? 0 : 100.0 * live[i]->events.size() / total, live[i]->rtt.back(), t_diff);
     };
     size_t best = 0;
     for (size_t i = 1; i < live.size(); ++i)
@@ -684,17 +708,19 @@ void compare_events(vector<Result>& rows) {
         if (score(i) == score(best)) ++live[i]->wins;
 }
 
-void print_stream_stats(Result& r, int measure_seconds) {
+void print_stream_stats(Result& r, int measure_seconds, bool t_diff) {
     double seconds = measure_seconds * double(r.rtt.size());
     if (!seconds) return;
-    printf("  %.1f msg/s  %.3f MiB/s  symbols=%zu/%zu  coverage=%.3f%%  rounds won=%d",
-           r.messages / seconds, r.bytes / seconds / 1048576, r.active.size(), r.by_symbol.size(),
-           r.coverage(), r.wins);
+    printf("  %.1f msg/s  %.3f MiB/s  symbols=%zu/%zu",
+           r.messages / seconds, r.bytes / seconds / 1048576, r.active.size(), r.by_symbol.size());
+    if (!t_diff) printf("  coverage=%.3f%%", r.coverage());
+    printf("  rounds won=%d", r.wins);
     if (r.lag.empty()) {
         puts("  win=n/a");
         return;
     }
-    printf("  win=%.3f%%\n", win_rate(r.lag));
+    if (!t_diff) printf("  win=%.3f%%", win_rate(r.lag));
+    putchar('\n');
     double p50 = 0, p95 = 0, p99 = 0;
     size_t n = 0;
     for (auto& samples : r.by_symbol) {
@@ -709,14 +735,15 @@ void print_stream_stats(Result& r, int measure_seconds) {
            n, p50/n/1e3, p95/n/1e3, p99/n/1e3);
 }
 
-void rank_ips(vector<Result>& rows, bool ws, int seconds) {
-    bool race = ws && rows.size() > 1;
+void rank_ips(vector<Result>& rows, const Endpoint& e, int seconds, bool t_diff) {
+    bool ws = e.ws;
+    bool race = ws && (t_diff || rows.size() > 1);
     for (auto& r : rows)
         for (auto s : {&r.tcp, &r.connect, &r.tls, &r.rtt, &r.lag}) ranges::sort(*s);
     if (race) {
-        ranges::stable_sort(rows, {}, [](const Result& r) {
+        ranges::stable_sort(rows, {}, [t_diff](const Result& r) {
             return ws_score(r.lag, r.errors + r.drops, r.coverage(),
-                            r.rtt.empty() ? INT64_MAX : percentile(r.rtt, 50));
+                            r.rtt.empty() ? INT64_MAX : percentile(r.rtt, 50), t_diff);
         });
     } else {
         ranges::stable_sort(rows, {}, [](const Result& r) {
@@ -732,8 +759,8 @@ void rank_ips(vector<Result>& rows, bool ws, int seconds) {
         print_stats("connect", r.connect);
         print_stats("TLS", r.tls);
         print_stats(ws ? "WS ping" : "REST RTT", r.rtt);
-        print_stats("WS lag", r.lag);
-        if (ws) print_stream_stats(r, seconds);
+        print_stats(t_diff ? (e.use_event_time() ? "RX - E" : "RX - T") : "WS lag", r.lag);
+        if (ws) print_stream_stats(r, seconds, t_diff);
     }
 }
 
@@ -889,7 +916,13 @@ void self_test() {
                 string text = R"({"stream":")" + e.streams[i] + R"(","data":{"s":")" + string(m.pairs[i]) +
                     (depth ? R"(","U":1,"u":7,"b":[["3","4"]],"a":[]}})" : R"(","t":7}})");
                 for (int j = 0; j < 1000; ++j)
-                    check(parse_event(parser, text, e) == Key{i, depth ? 1u : 0u, 7}, "event parser");
+                    check(parse_event(parser, text, e, 123, false).key == Key{i, depth ? 1u : 0u, 7}, "event parser");
+                bool spot = m.endpoint == "spot-ws";
+                text = R"({"stream":")" + e.streams[i] + R"(","data":{"E":11,"s":")" + string(m.pairs[i]) +
+                    (spot && depth ? R"("}})" : R"(","T":10}})");
+                ns ref = spot ? (depth ? 11000 : 10000) : 10000000;
+                auto event = parse_event(parser, text, e, ref - 37, true);
+                check(event.stamp == -37 && event.key.symbol == i, "signed exchange lag");
             }
         }
     }
@@ -914,6 +947,19 @@ void self_test() {
     compare_events(rows);
     check(rows[0].lag.empty() && rows[1].lag.empty(), "different depth ranges");
     check(qualifiers(rows, 1, true).empty(), "no winner without common events");
+    vector<Result> absolute(2);
+    for (size_t i = 0; i < absolute.size(); ++i) {
+        absolute[i].events = rows[i].events;
+        absolute[i].rtt = {10};
+        absolute[i].by_symbol.resize(1);
+    }
+    absolute[0].events.push_back({{0,8,10}, -3});
+    compare_events(absolute, true);
+    check(absolute[0].lag == Samples{-3,100} && absolute[1].lag == Samples{101}, "independent depth samples");
+    check(absolute[0].wins == 1 && absolute[1].wins == 0, "t-diff ranking");
+    absolute.resize(1);
+    compare_events(absolute, true);
+    check(absolute[0].lag.size() == 4 && absolute[0].by_symbol[0].size() == 4, "single IP t-diff");
     rows[2].rtt.clear();
     check(qualifiers(rows, 2, false).size() == 2, "failed IP eliminated");
     rows[0].ip = "winner";
@@ -1023,10 +1069,10 @@ vector<Result> measure_group(SSL_CTX* ctx, const Endpoint& e, const Source& src,
         }
         workers.clear();
         if (spot) limit.attempts.insert(limit.attempts.end(), rows.size(), chrono::steady_clock::now());
-        if (e.ws) compare_events(rows);
+        if (e.ws) compare_events(rows, src.t_diff);
         if (i + 1 < rounds) this_thread::sleep_for(250ms);
     }
-    rank_ips(rows, e.ws, seconds);
+    rank_ips(rows, e, seconds, src.t_diff);
     return rows;
 }
 
@@ -1088,7 +1134,7 @@ int main(int argc, char** argv) try {
         string arg = argv[i];
         if (arg == "--self-test") { self_test(); return 0; }
         if (arg == "--help") {
-            cout << "mercurius [--endpoint NAME] [--stream-type trade|depth] [--rounds N] [--timestamp app|kernel|nic] "
+            cout << "mercurius [--endpoint NAME] [--stream-type trade|depth] [--rounds N] [--mode relative|t-diff] [--timestamp app|kernel|nic] "
                     "[--interface IFACE] [--write-host] [--discover-secs N | --use-cache]\n"
                     "mercurius [--endpoint NAME] --discover-only [--discover-secs N]\n"
                     "mercurius --restore-host\n";
@@ -1103,6 +1149,11 @@ int main(int argc, char** argv) try {
             string_view type = argv[i];
             check(type == "trade" || type == "depth", "--stream-type expects trade or depth");
             streams = {type == "depth"};
+        }
+        else if (arg == "--mode") {
+            string_view mode = argv[i];
+            check(mode == "relative" || mode == "t-diff", "--mode expects relative or t-diff");
+            src.t_diff = mode == "t-diff";
         }
         else if (arg == "--timestamp") src.mode = argv[i];
         else if (arg == "--interface") src.device = argv[i];
@@ -1128,6 +1179,7 @@ int main(int argc, char** argv) try {
         selected.push_back(nullptr); // REST
     }
     bool ws = selected.front() != nullptr;
+    check(!src.t_diff || (ws && !only), "--mode t-diff requires a WS benchmark");
     check(streams.size() == 2 || (ws && !only), "--stream-type requires a WS benchmark");
     check(!write || !ws, "--write-host requires a REST endpoint");
     if (!rounds) rounds = !ws && (seconds || use_cache) ? 1 : 5;
@@ -1137,6 +1189,7 @@ int main(int argc, char** argv) try {
         ctx.reset(SSL_CTX_new(TLS_client_method()));
         check(ctx && SSL_CTX_set_default_verify_paths(ctx.get()), "TLS trust store");
         SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+        if (ws) cout << "mode=" << (src.t_diff ? "t-diff" : "relative") << "  ";
         cout << "timestamp=" << src.mode << (ws ? "  final rounds=" : "  rounds=") << rounds << '\n';
     }
     dns_check(ares_library_init(ARES_LIB_INIT_ALL));
