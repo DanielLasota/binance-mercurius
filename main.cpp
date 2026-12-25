@@ -422,7 +422,7 @@ struct Window {
     int seconds;
     atomic<ns> start{0};
     void ready() {
-        if (--pending == 0) start = now() + 3 * second_ns;
+        if (--pending == 0) start = now() + second_ns;
     }
 };
 
@@ -758,12 +758,12 @@ struct Stage {
 };
 
 Stage stage_for(size_t count, int final_rounds) {
-    if (count <= 4) return {1, 30, final_rounds};
+    if (count <= 4) return {1, 15, final_rounds};
     size_t groups = (count + 3) / 4;
-    if (count > 40) return {groups, 5, 1};
-    if (count > 16) return {groups, 10, 1};
-    if (count > 8) return {groups, 15, 1};
-    return {groups, 20, 2};
+    if (count > 40) return {groups, 3, 1};
+    if (count > 16) return {groups, 5, 1};
+    if (count > 8) return {groups, 10, 1};
+    return {groups, 10, 2};
 }
 
 // Spread the remainder across groups, e.g. 9 -> 3+3+3 instead of 4+4+1.
@@ -936,11 +936,18 @@ void self_test() {
         }
         check(stage_for(left, 7).rounds == 7, "final rounds");
     }
-    Window window{2, 30};
+    for (auto [count, seconds, rounds] : {Stage{41, 3, 1}, Stage{40, 5, 1}, Stage{17, 5, 1},
+                                          Stage{16, 10, 1}, Stage{9, 10, 1}, Stage{8, 10, 2},
+                                          Stage{5, 10, 2}, Stage{4, 15, 5}}) {
+        auto stage = stage_for(count, 5);
+        check(stage.seconds == seconds && stage.rounds == rounds, "WS schedule");
+    }
+    Window window{2, 15};
     window.ready();
     check(window.start == 0, "premature start");
+    auto ready_at = now();
     window.ready();
-    check(window.start > now(), "missing warm-up");
+    check(window.start >= ready_at + second_ns && window.start <= now() + second_ns, "WS warm-up");
     Frame f{};
     string data = "\x81\x03" "ab";
     string_view view = data;
@@ -1074,13 +1081,14 @@ int main(int argc, char** argv) try {
     }
     Source src;
     string endpoint;
+    vector<bool> streams{false, true}; // Trade, then Depth
     int rounds = 0, seconds = 0;
     bool write = false, only = false, use_cache = false;
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "--self-test") { self_test(); return 0; }
         if (arg == "--help") {
-            cout << "mercurius [--endpoint NAME] [--rounds N] [--timestamp app|kernel|nic] "
+            cout << "mercurius [--endpoint NAME] [--stream-type trade|depth] [--rounds N] [--timestamp app|kernel|nic] "
                     "[--interface IFACE] [--write-host] [--discover-secs N | --use-cache]\n"
                     "mercurius [--endpoint NAME] --discover-only [--discover-secs N]\n"
                     "mercurius --restore-host\n";
@@ -1091,6 +1099,11 @@ int main(int argc, char** argv) try {
         if (arg == "--use-cache") { use_cache = true; continue; }
         check(++i < argc, "missing value for " + arg);
         if (arg == "--endpoint") endpoint = argv[i];
+        else if (arg == "--stream-type") {
+            string_view type = argv[i];
+            check(type == "trade" || type == "depth", "--stream-type expects trade or depth");
+            streams = {type == "depth"};
+        }
         else if (arg == "--timestamp") src.mode = argv[i];
         else if (arg == "--interface") src.device = argv[i];
         else if (arg == "--rounds" || arg == "--discover-secs") {
@@ -1115,6 +1128,7 @@ int main(int argc, char** argv) try {
         selected.push_back(nullptr); // REST
     }
     bool ws = selected.front() != nullptr;
+    check(streams.size() == 2 || (ws && !only), "--stream-type requires a WS benchmark");
     check(!write || !ws, "--write-host requires a REST endpoint");
     if (!rounds) rounds = !ws && (seconds || use_cache) ? 1 : 5;
     unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(nullptr, SSL_CTX_free);
@@ -1133,12 +1147,11 @@ int main(int argc, char** argv) try {
         string name = market ? string(market->endpoint) : endpoint;
         string prefix = market ? string(market->prefix) : "";
         if (market && !only) {
-            results[prefix + "TradeIp"] = "";
-            results[prefix + "DepthIp"] = "";
+            for (bool depth : streams) results[prefix + (depth ? "DepthIp" : "TradeIp")] = "";
         }
         try {
             string url = urls.at(name);
-            auto e = parse_url(url, market);
+            auto e = parse_url(url, market, streams.front());
             cout << (use_cache ? "Cache " : "DNS ") << e.host << '\n';
             auto ips = discover(e.host, seconds, use_cache);
             check(!ips.empty(), "no DNS A records");
@@ -1154,10 +1167,10 @@ int main(int argc, char** argv) try {
                 }
                 continue;
             }
-            for (bool depth : {false, true}) {
+            for (bool depth : streams) {
                 string field = prefix + (depth ? "DepthIp" : "TradeIp");
                 try {
-                    if (depth) e = parse_url(url, market, true);
+                    if (depth != e.depth) e = parse_url(url, market, depth);
                     cout << field << "  symbols=" << e.symbols.size() << '\n';
                     results[field] = benchmark(ctx.get(), e, src, ips, rounds, limit);
                 } catch (const exception& ex) {

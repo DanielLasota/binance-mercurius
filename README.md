@@ -43,7 +43,11 @@ Podstaw nazwę swojego interfejsu. Tryb `nic` wymaga zegara PHC i filtra RX ALL.
 | USD-M | `usdm-ws` | 49 | `usdMFuturesTradeIp`, `usdMFuturesDepthIp` |
 | COIN-M | `coinm-ws` | 20 | `coinMFuturesTradeIp`, `coinMFuturesDepthIp` |
 
-Każdy rynek uruchamia oba strumienie kolejno. Nie ma opcji pomiaru samego `@trade`. Listy par są w [Pairs.hpp](Pairs.hpp).
+Domyślnie każdy rynek uruchamia kolejno Trade i Depth. Opcja `--stream-type trade` lub `--stream-type depth` ogranicza turniej WS i wynik `sCfg` do wybranego strumienia. Listy par są w [Pairs.hpp](Pairs.hpp).
+
+```bash
+./build-aws/mercurius --endpoint spot-ws --use-cache --timestamp nic --stream-type depth
+```
 
 ## 4. Wklej wynik do Unhuman
 
@@ -52,8 +56,8 @@ Skopiuj pola z końcowego JSON do `sCfg` w `LinuxCfg.json`. **Puste pole oznacza
 ## Jak działa turniej
 
 - Grupy startują kolejno. Z 3–4 IP awansują dwa, z pary jedno. Przed każdym etapem program losuje grupy na nowo.
-- Każda runda zaczyna się od 3 s rozgrzewki. `--rounds` zmienia tylko liczbę rund finału WS, domyślnie 5 × 30 s.
-- Przy 100 IP typowy przebieg to **100 → 50 → 26 → 14 → 8 → 4**. To około 12 minut na strumień plus DNS, połączenia i przerwy.
+- Każda runda zaczyna się od 1 s rozgrzewki. Czas pomiaru na grupę zależy od liczby IP w etapie. Powyżej 40 IP trwa 1 × 3 s, przy 17–40 IP 1 × 5 s, przy 9–16 IP 1 × 10 s, a przy 5–8 IP 2 × 10 s. Finał (do 4 IP) trwa domyślnie 5 × 15 s. `--rounds` zmienia tylko liczbę rund finału WS.
+- Przy 100 IP typowy przebieg to **100 → 50 → 26 → 14 → 8 → 4**. To około 6 minut na strumień plus DNS, połączenia i przerwy.
 - `WS lag` pokazuje, ile µs po pierwszym odbiorcy dotarło to samo zdarzenie. W rankingu najpierw liczą się błędy i rozłączenia, potem pokrycie zdarzeń i najniższe p50, p95 oraz p99.
 
 **REST** działa osobno i mierzy wszystkie IP równolegle. Użyj `--endpoint spot-rest`, `usdm-rest` lub `coinm-rest`. Tylko REST obsługuje `--write-host`. Opcja `--restore-host` przywraca **cały** plik `/etc/hosts` z kopii.
